@@ -3,6 +3,31 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ----------------------------
+# RoPE 旋转位置编码辅助函数
+# ----------------------------
+
+def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0):
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+    t = torch.arange(end, device=freqs.device, dtype=torch.float32)
+    freqs = torch.outer(t, freqs).float()
+    freqs_cos = torch.cos(freqs)  # [end, dim//2]
+    freqs_sin = torch.sin(freqs)  # [end, dim//2]
+    return freqs_cos, freqs_sin
+
+def apply_rotary_emb(xq, xk, freqs_cos, freqs_sin):
+    xq_r, xq_i = xq.chunk(2, dim=-1)
+    xk_r, xk_i = xk.chunk(2, dim=-1)
+    
+    freqs_cos = freqs_cos.unsqueeze(0)  # [1, T, dim//2]
+    freqs_sin = freqs_sin.unsqueeze(0)  # [1, T, dim//2]
+    
+    xq_out = torch.cat([xq_r * freqs_cos - xq_i * freqs_sin, xq_i * freqs_cos + xq_r * freqs_sin], dim=-1)
+    xk_out = torch.cat([xk_r * freqs_cos - xk_i * freqs_sin, xk_i * freqs_cos + xk_r * freqs_sin], dim=-1)
+    
+    return xq_out, xk_out
+
+
+# ----------------------------
 # 定义 Transformer 模型
 # ----------------------------
 
@@ -24,6 +49,11 @@ class Head(nn.Module):
             torch.tril(torch.ones(block_size, block_size))
         )
 
+        # RoPE 预计算
+        freqs_cos, freqs_sin = precompute_freqs_cis(head_size, block_size)
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
@@ -35,6 +65,9 @@ class Head(nn.Module):
         k = self.key(x)      # [B, T, head_size]
         q = self.query(x)    # [B, T, head_size]
         v = self.value(x)    # [B, T, head_size]
+
+        # Apply RoPE
+        q, k = apply_rotary_emb(q, k, self.freqs_cos[:T], self.freqs_sin[:T])
 
         # attention score
         # q @ k.T: [B, T, head_size] @ [B, head_size, T] -> [B, T, T]
@@ -162,8 +195,8 @@ class MiniGPT(nn.Module):
         # token embedding: token id -> vector
         self.token_embedding_table = nn.Embedding(vocab_size, n_embd)
 
-        # position embedding: position id -> vector
-        self.position_embedding_table = nn.Embedding(block_size, n_embd)
+        # position embedding: position id -> vector (removed for RoPE)
+        # self.position_embedding_table = nn.Embedding(block_size, n_embd)
 
         self.dropout = nn.Dropout(dropout)
 
@@ -207,10 +240,8 @@ class MiniGPT(nn.Module):
 
         token_emb = self.token_embedding_table(idx)  # [B, T, C]
 
-        pos = torch.arange(T, device=idx.device)
-        pos_emb = self.position_embedding_table(pos) # [T, C]
-
-        x = token_emb + pos_emb                      # [B, T, C]
+        # RoPE 已经将位置信息注入到 Attention 的 Query 和 Key 中，因此不再需要绝对位置编码
+        x = token_emb                                # [B, T, C]
         x = self.dropout(x)
 
         x = self.blocks(x)                           # [B, T, C]

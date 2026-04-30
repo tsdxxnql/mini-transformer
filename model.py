@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from typing import Optional, Tuple, List
 
 # ----------------------------
 # RoPE 旋转位置编码辅助函数
@@ -31,9 +32,13 @@ def apply_rotary_emb(xq, xk, freqs_cos, freqs_sin):
 # 定义 Transformer 模型
 # ----------------------------
 
+# KV Cache 类型别名：每个 Head 对应一个 (k_cache, v_cache) tuple
+# k_cache / v_cache shape: [B, T_cached, head_size]
+HeadCache = Tuple[torch.Tensor, torch.Tensor]
+
 class Head(nn.Module):
     """
-    单个 self-attention head
+    单个 self-attention head，支持 KV Cache 增量推理。
     """
 
     def __init__(self, n_embd, head_size, block_size, dropout):
@@ -56,42 +61,71 @@ class Head(nn.Module):
 
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x):
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: Optional[HeadCache] = None,
+    ) -> Tuple[torch.Tensor, HeadCache]:
         """
-        x: [B, T, C]
+        Args:
+            x:        [B, T_new, C]  — 本次输入（prefill 时 T_new=T，decode 时 T_new=1）
+            kv_cache: (k_past, v_past) 各 [B, T_past, head_size]，或 None
+
+        Returns:
+            out:       [B, T_new, head_size]
+            new_cache: (k_full, v_full) 各 [B, T_past+T_new, head_size]
         """
-        B, T, C = x.shape
+        B, T_new, C = x.shape
 
-        k = self.key(x)      # [B, T, head_size]
-        q = self.query(x)    # [B, T, head_size]
-        v = self.value(x)    # [B, T, head_size]
+        # 计算当前输入的 K/Q/V
+        k_new = self.key(x)    # [B, T_new, head_size]
+        q_new = self.query(x)  # [B, T_new, head_size]
+        v_new = self.value(x)  # [B, T_new, head_size]
 
-        # Apply RoPE
-        q, k = apply_rotary_emb(q, k, self.freqs_cos[:T], self.freqs_sin[:T])
+        # 确定当前新 token 在序列中的绝对位置（用于 RoPE）
+        if kv_cache is not None:
+            T_past = kv_cache[0].shape[1]
+        else:
+            T_past = 0
 
-        # attention score
-        # q @ k.T: [B, T, head_size] @ [B, head_size, T] -> [B, T, T]
-        wei = q @ k.transpose(-2, -1)
+        # 仅对新 token 应用对应位置的 RoPE
+        freqs_cos_new = self.freqs_cos[T_past : T_past + T_new]  # [T_new, head_size//2]
+        freqs_sin_new = self.freqs_sin[T_past : T_past + T_new]  # [T_new, head_size//2]
+        q_new, k_new = apply_rotary_emb(q_new, k_new, freqs_cos_new, freqs_sin_new)
 
-        # scale
-        wei = wei * (k.shape[-1] ** -0.5)
+        # 拼接历史 K/V（如果有 cache）
+        if kv_cache is not None:
+            k_past, v_past = kv_cache
+            k_full = torch.cat([k_past, k_new], dim=1)  # [B, T_past+T_new, head_size]
+            v_full = torch.cat([v_past, v_new], dim=1)
+        else:
+            k_full = k_new
+            v_full = v_new
 
-        # causal mask
-        wei = wei.masked_fill(self.tril[:T, :T] == 0, float("-inf"))
+        T_full = k_full.shape[1]  # T_past + T_new
 
-        # attention weights
+        # attention score: [B, T_new, T_full]
+        wei = q_new @ k_full.transpose(-2, -1)
+        wei = wei * (k_full.shape[-1] ** -0.5)
+
+        # causal mask：T_new 行 × T_full 列的右下角子矩阵
+        # tril[T_past:T_full, :T_full] 保证 query 不看到未来的 key
+        causal_mask = self.tril[T_past:T_full, :T_full]  # [T_new, T_full]
+        wei = wei.masked_fill(causal_mask == 0, float("-inf"))
+
         wei = F.softmax(wei, dim=-1)
         wei = self.dropout(wei)
 
-        # weighted sum of values
-        out = wei @ v        # [B, T, head_size]
-        return out
+        out = wei @ v_full  # [B, T_new, head_size]
+
+        new_cache: HeadCache = (k_full, v_full)
+        return out, new_cache
 
 
 class MultiHeadAttention(nn.Module):
     """
-    多头注意力
-    
+    多头注意力，支持 KV Cache。
+
     注意：
     num_heads * head_size 不一定必须等于 n_embd。
     这里最后用 self.proj 把拼接后的维度投影回 n_embd，
@@ -111,16 +145,35 @@ class MultiHeadAttention(nn.Module):
         self.proj = nn.Linear(concat_dim, n_embd)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x):
-        # 每个 head 输出 [B, T, head_size]
-        # 拼接后 [B, T, num_heads * head_size]
-        out = torch.cat([head(x) for head in self.heads], dim=-1)
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: Optional[List[HeadCache]] = None,
+    ) -> Tuple[torch.Tensor, List[HeadCache]]:
+        """
+        Args:
+            x:        [B, T_new, C]
+            kv_cache: 长度为 num_heads 的列表，每项是 (k_past, v_past)；或 None
 
-        # 投影回 n_embd
+        Returns:
+            out:       [B, T_new, n_embd]
+            new_cache: 长度为 num_heads 的列表
+        """
+        head_outputs = []
+        new_cache: List[HeadCache] = []
+
+        for i, head in enumerate(self.heads):
+            h_cache = kv_cache[i] if kv_cache is not None else None
+            h_out, h_new_cache = head(x, h_cache)
+            head_outputs.append(h_out)
+            new_cache.append(h_new_cache)
+
+        # 每个 head 输出 [B, T_new, head_size]，拼接后 [B, T_new, num_heads * head_size]
+        out = torch.cat(head_outputs, dim=-1)
         out = self.proj(out)
         out = self.dropout(out)
 
-        return out
+        return out, new_cache
 
 
 class FeedForward(nn.Module):
@@ -142,6 +195,9 @@ class FeedForward(nn.Module):
     def forward(self, x):
         return self.net(x)
 
+
+# Block 层的 KV Cache 类型：每个 Block 存一个 MHA 的 cache（List[HeadCache]）
+BlockCache = List[HeadCache]
 
 class Block(nn.Module):
     """
@@ -166,16 +222,33 @@ class Block(nn.Module):
         self.ln1 = nn.LayerNorm(n_embd)
         self.ln2 = nn.LayerNorm(n_embd)
 
-    def forward(self, x):
-        # Pre-LN Transformer
-        x = x + self.sa(self.ln1(x))
-        x = x + self.ffwd(self.ln2(x))
-        return x
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: Optional[BlockCache] = None,
+    ) -> Tuple[torch.Tensor, BlockCache]:
+        """
+        Args:
+            x:        [B, T_new, C]
+            kv_cache: 该 Block 的 MHA cache（List[HeadCache]），或 None
 
+        Returns:
+            x:         [B, T_new, C]
+            new_cache: 更新后的 BlockCache
+        """
+        # Pre-LN Transformer
+        sa_out, new_cache = self.sa(self.ln1(x), kv_cache)
+        x = x + sa_out
+        x = x + self.ffwd(self.ln2(x))
+        return x, new_cache
+
+
+# 整个模型的 KV Cache：每层一个 BlockCache
+ModelCache = List[BlockCache]
 
 class MiniGPT(nn.Module):
     """
-    一个最小版 decoder-only Transformer
+    一个最小版 decoder-only Transformer，支持 KV Cache 推理。
     """
 
     def __init__(
@@ -200,7 +273,7 @@ class MiniGPT(nn.Module):
 
         self.dropout = nn.Dropout(dropout)
 
-        self.blocks = nn.Sequential(*[
+        self.blocks = nn.ModuleList([
             Block(
                 n_embd=n_embd,
                 num_heads=num_heads,
@@ -228,60 +301,103 @@ class MiniGPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(
+        self,
+        idx: torch.Tensor,
+        targets: Optional[torch.Tensor] = None,
+        past_kv: Optional[ModelCache] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], ModelCache]:
         """
-        idx:     [B, T]
-        targets: [B, T]
+        Args:
+            idx:      [B, T]  — 输入 token ids（有 KV Cache 时 T=1）
+            targets:  [B, T]  — 训练目标（推理时为 None）
+            past_kv:  各层历史 KV Cache；None 表示首次前向（prefill）
+
+        Returns:
+            logits:   [B, T, vocab_size]
+            loss:     标量 or None
+            new_kv:   更新后的 ModelCache（供下一步使用）
         """
         B, T = idx.shape
 
-        if T > self.block_size:
-            raise ValueError("Sequence length is larger than block_size.")
+        # 有 KV Cache 时，序列长度检查基于总长度
+        if past_kv is not None:
+            T_past = past_kv[0][0][0].shape[1]  # layer0 -> head0 -> k_cache -> T_past
+        else:
+            T_past = 0
+
+        if T_past + T > self.block_size:
+            raise ValueError(
+                f"Total sequence length ({T_past + T}) exceeds block_size ({self.block_size})."
+            )
 
         token_emb = self.token_embedding_table(idx)  # [B, T, C]
 
         # RoPE 已经将位置信息注入到 Attention 的 Query 和 Key 中，因此不再需要绝对位置编码
-        x = token_emb                                # [B, T, C]
+        x = token_emb  # [B, T, C]
         x = self.dropout(x)
 
-        x = self.blocks(x)                           # [B, T, C]
-        x = self.ln_f(x)                             # [B, T, C]
+        new_kv: ModelCache = []
+        for i, block in enumerate(self.blocks):
+            layer_cache = past_kv[i] if past_kv is not None else None
+            x, layer_new_cache = block(x, layer_cache)
+            new_kv.append(layer_new_cache)
 
-        logits = self.lm_head(x)                     # [B, T, vocab_size]
+        x = self.ln_f(x)                      # [B, T, C]
+        logits = self.lm_head(x)              # [B, T, vocab_size]
 
         loss = None
         if targets is not None:
             B, T, V = logits.shape
-
             logits_flat = logits.reshape(B * T, V)
             targets_flat = targets.reshape(B * T)
-
             loss = F.cross_entropy(logits_flat, targets_flat)
 
-        return logits, loss
+        return logits, loss, new_kv
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens):
+    def generate(self, idx: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
         """
-        自回归生成文本
-        idx: [B, T]
+        使用 KV Cache 的自回归生成。
+
+        Prefill 阶段：一次性处理整个 prompt，建立 KV Cache。
+        Decode 阶段：每步只输入 1 个新 token，利用缓存的 K/V。
+
+        Args:
+            idx:            [B, T]  — 初始 prompt token ids
+            max_new_tokens: 要生成的新 token 数量
+
+        Returns:
+            idx: [B, T + max_new_tokens]
         """
         self.eval()
 
-        for _ in range(max_new_tokens):
-            # 如果上下文太长，只保留最后 block_size 个 token
-            idx_cond = idx[:, -self.block_size:]
+        # ── Prefill ──────────────────────────────────────────────────
+        # 如果 prompt 超过 block_size，截断到最后 block_size 个 token
+        idx_cond = idx[:, -self.block_size:]
+        logits, _, past_kv = self(idx_cond)          # 建立 KV Cache
 
-            logits, _ = self(idx_cond)
+        # 采样第一个新 token
+        next_token_logits = logits[:, -1, :]         # [B, vocab_size]
+        probs = F.softmax(next_token_logits, dim=-1)
+        idx_next = torch.multinomial(probs, num_samples=1)  # [B, 1]
+        idx = torch.cat((idx, idx_next), dim=1)
 
-            # 只看最后一个位置的预测
-            logits = logits[:, -1, :]        # [B, vocab_size]
+        # ── Decode（增量，每步只计算 1 个 token）────────────────────
+        for _ in range(max_new_tokens - 1):
+            # 检查 cache 长度是否快满，满了则不能继续（或可重置）
+            T_cached = past_kv[0][0][0].shape[1]
+            if T_cached >= self.block_size:
+                # Cache 已满：回退到无 cache 的滑窗模式
+                idx_cond = idx[:, -self.block_size:]
+                logits, _, past_kv = self(idx_cond)
+            else:
+                # 只输入最新的 1 个 token，复用历史 KV
+                logits, _, past_kv = self(idx_next, past_kv=past_kv)
 
-            probs = F.softmax(logits, dim=-1)
-
-            # 按概率采样下一个 token
-            idx_next = torch.multinomial(probs, num_samples=1)  # [B, 1]
-
+            next_token_logits = logits[:, -1, :]
+            probs = F.softmax(next_token_logits, dim=-1)
+            idx_next = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, idx_next), dim=1)
 
         self.train()

@@ -44,7 +44,7 @@ def estimate_loss():
         losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             X, Y = get_batch(split)
-            logits, loss = model(X, Y)
+            logits, loss, _ = model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean().item()
     model.train()
@@ -71,7 +71,7 @@ for step in range(max_iters + 1):
 
     xb, yb = get_batch("train")
 
-    logits, loss = model(xb, yb)
+    logits, loss, _ = model(xb, yb)
 
     optimizer.zero_grad(set_to_none=True)
     loss.backward()

@@ -193,7 +193,137 @@ class FeedForward(nn.Module):
         )
 
     def forward(self, x):
+        return self.net(x), None  # aux_loss=None，接口与 MoE 保持一致
+
+
+# ----------------------------
+# Mixture of Experts (Sparse MoE)
+# ----------------------------
+
+class Expert(nn.Module):
+    """
+    单个专家：与 FeedForward 结构相同（4x 扩展），共享 dropout。
+    """
+
+    def __init__(self, n_embd: int, dropout: float):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_embd, 4 * n_embd),
+            nn.ReLU(),
+            nn.Linear(4 * n_embd, n_embd),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
+
+
+class TopKRouter(nn.Module):
+    """
+    Top-K 门控路由器。
+
+    输入 x: [B, T, C]
+    输出:
+        gates:     [B, T, top_k]  — 每个 token 分配给各专家的权重（softmax 归一化）
+        indices:   [B, T, top_k]  — 每个 token 选中的专家下标
+        aux_loss:  标量           — 负载均衡辅助损失
+    """
+
+    def __init__(self, n_embd: int, num_experts: int, top_k: int):
+        super().__init__()
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.gate = nn.Linear(n_embd, num_experts, bias=False)
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, C = x.shape
+        N = B * T  # token 总数
+
+        # logits: [N, num_experts]
+        logits = self.gate(x.view(N, C))
+
+        # 选出每个 token 的 Top-K 专家
+        topk_logits, indices = logits.topk(self.top_k, dim=-1)  # [N, top_k]
+        gates = F.softmax(topk_logits, dim=-1)                  # [N, top_k]
+
+        # ---------- 负载均衡 aux_loss ----------
+        # 参考 Switch Transformer / ST-MoE 论文：
+        #   L_aux = num_experts * sum_e( f_e * p_e )
+        # f_e: 该专家被选中的 token 比例（不可微，用 detach）
+        # p_e: 所有 token 的路由 logits 经 softmax 后在专家 e 的均值（可微）
+        with torch.no_grad():
+            # one-hot: [N, num_experts]
+            expert_mask = torch.zeros(N, self.num_experts, device=x.device)
+            expert_mask.scatter_(1, indices[:, :1], 1.0)  # 只用 top-1 计算 f_e
+            f_e = expert_mask.mean(dim=0)                 # [num_experts]
+
+        p_e = F.softmax(logits, dim=-1).mean(dim=0)       # [num_experts]，可微
+        aux_loss = self.num_experts * (f_e * p_e).sum()
+        # --------------------------------------
+
+        return gates.view(B, T, self.top_k), indices.view(B, T, self.top_k), aux_loss
+
+
+class SparseMoE(nn.Module):
+    """
+    稀疏混合专家层：用 TopKRouter 决定每个 token 发送到哪 K 个专家，
+    对专家输出做加权求和，最终形状不变 [B, T, C]。
+
+    forward 返回 (output, aux_loss) 以与 FeedForward 接口保持一致。
+    """
+
+    def __init__(
+        self,
+        n_embd: int,
+        num_experts: int,
+        top_k: int,
+        dropout: float,
+    ):
+        super().__init__()
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.experts = nn.ModuleList(
+            [Expert(n_embd, dropout) for _ in range(num_experts)]
+        )
+        self.router = TopKRouter(n_embd, num_experts, top_k)
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            x: [B, T, C]
+        Returns:
+            out:      [B, T, C]
+            aux_loss: 标量
+        """
+        B, T, C = x.shape
+        gates, indices, aux_loss = self.router(x)  # [B,T,K], [B,T,K], scalar
+
+        # 展平到 token 维度
+        x_flat = x.view(B * T, C)                  # [N, C]
+        gates_flat = gates.view(B * T, self.top_k)  # [N, K]
+        idx_flat = indices.view(B * T, self.top_k)  # [N, K]
+
+        out = torch.zeros_like(x_flat)              # [N, C]
+
+        # 按专家分批计算，避免循环 N 次
+        for k in range(self.top_k):
+            expert_idx = idx_flat[:, k]              # [N] — 每个 token 选的第 k 个专家
+            gate_k = gates_flat[:, k].unsqueeze(-1)  # [N, 1]
+
+            for e in range(self.num_experts):
+                # 选出发往专家 e 的 token 下标
+                mask = (expert_idx == e)             # [N] bool
+                if not mask.any():
+                    continue
+                tokens_e = x_flat[mask]              # [n_e, C]
+                expert_out = self.experts[e](tokens_e)  # [n_e, C]
+                out[mask] += gate_k[mask] * expert_out
+
+        return out.view(B, T, C), aux_loss
 
 
 # Block 层的 KV Cache 类型：每个 Block 存一个 MHA 的 cache（List[HeadCache]）
@@ -203,10 +333,20 @@ class Block(nn.Module):
     """
     一个 Transformer block:
     LayerNorm -> MultiHeadAttention -> residual
-    LayerNorm -> FeedForward        -> residual
+    LayerNorm -> FeedForward / MoE  -> residual
     """
 
-    def __init__(self, n_embd, num_heads, head_size, block_size, dropout):
+    def __init__(
+        self,
+        n_embd,
+        num_heads,
+        head_size,
+        block_size,
+        dropout,
+        # MoE 参数（若 num_experts <= 1 则退化为普通 FFN）
+        num_experts: int = 1,
+        top_k: int = 1,
+    ):
         super().__init__()
 
         self.sa = MultiHeadAttention(
@@ -217,7 +357,15 @@ class Block(nn.Module):
             dropout=dropout,
         )
 
-        self.ffwd = FeedForward(n_embd, dropout)
+        if num_experts > 1:
+            self.ffwd = SparseMoE(
+                n_embd=n_embd,
+                num_experts=num_experts,
+                top_k=top_k,
+                dropout=dropout,
+            )
+        else:
+            self.ffwd = FeedForward(n_embd, dropout)
 
         self.ln1 = nn.LayerNorm(n_embd)
         self.ln2 = nn.LayerNorm(n_embd)
@@ -226,7 +374,7 @@ class Block(nn.Module):
         self,
         x: torch.Tensor,
         kv_cache: Optional[BlockCache] = None,
-    ) -> Tuple[torch.Tensor, BlockCache]:
+    ) -> Tuple[torch.Tensor, BlockCache, Optional[torch.Tensor]]:
         """
         Args:
             x:        [B, T_new, C]
@@ -235,12 +383,14 @@ class Block(nn.Module):
         Returns:
             x:         [B, T_new, C]
             new_cache: 更新后的 BlockCache
+            aux_loss:  MoE 负载均衡损失（标量），FFN 时为 None
         """
         # Pre-LN Transformer
         sa_out, new_cache = self.sa(self.ln1(x), kv_cache)
         x = x + sa_out
-        x = x + self.ffwd(self.ln2(x))
-        return x, new_cache
+        ffwd_out, aux_loss = self.ffwd(self.ln2(x))
+        x = x + ffwd_out
+        return x, new_cache, aux_loss
 
 
 # 整个模型的 KV Cache：每层一个 BlockCache
@@ -248,7 +398,7 @@ ModelCache = List[BlockCache]
 
 class MiniGPT(nn.Module):
     """
-    一个最小版 decoder-only Transformer，支持 KV Cache 推理。
+    一个最小版 decoder-only Transformer，支持 KV Cache 推理 + 可选 Sparse MoE。
     """
 
     def __init__(
@@ -260,6 +410,10 @@ class MiniGPT(nn.Module):
         head_size,
         num_layers,
         dropout,
+        # MoE 参数
+        num_experts: int = 1,
+        top_k: int = 1,
+        moe_aux_loss_coef: float = 0.01,
     ):
         super().__init__()
 
@@ -273,6 +427,8 @@ class MiniGPT(nn.Module):
 
         self.dropout = nn.Dropout(dropout)
 
+        self.moe_aux_loss_coef = moe_aux_loss_coef
+
         self.blocks = nn.ModuleList([
             Block(
                 n_embd=n_embd,
@@ -280,6 +436,8 @@ class MiniGPT(nn.Module):
                 head_size=head_size,
                 block_size=block_size,
                 dropout=dropout,
+                num_experts=num_experts,
+                top_k=top_k,
             )
             for _ in range(num_layers)
         ])
@@ -338,10 +496,13 @@ class MiniGPT(nn.Module):
         x = self.dropout(x)
 
         new_kv: ModelCache = []
+        total_aux_loss = torch.tensor(0.0, device=x.device)
         for i, block in enumerate(self.blocks):
             layer_cache = past_kv[i] if past_kv is not None else None
-            x, layer_new_cache = block(x, layer_cache)
+            x, layer_new_cache, aux_loss = block(x, layer_cache)
             new_kv.append(layer_new_cache)
+            if aux_loss is not None:
+                total_aux_loss = total_aux_loss + aux_loss
 
         x = self.ln_f(x)                      # [B, T, C]
         logits = self.lm_head(x)              # [B, T, vocab_size]
@@ -352,6 +513,8 @@ class MiniGPT(nn.Module):
             logits_flat = logits.reshape(B * T, V)
             targets_flat = targets.reshape(B * T)
             loss = F.cross_entropy(logits_flat, targets_flat)
+            # 加入负载均衡辅助损失（仅训练时）
+            loss = loss + self.moe_aux_loss_coef * total_aux_loss
 
         return logits, loss, new_kv
 

@@ -20,7 +20,13 @@ model = MiniGPT(
     head_size=head_size,
     num_layers=num_layers,
     dropout=dropout,
+    num_experts=num_experts if use_moe else 1,
+    top_k=top_k if use_moe else 1,
+    moe_aux_loss_coef=moe_aux_loss_coef,
 ).to(device)
+
+moe_tag = f"MoE(experts={num_experts}, top_k={top_k})" if use_moe else "FFN"
+print(f"FFN type: {moe_tag}")
 
 num_params = sum(p.numel() for p in model.parameters())
 print(f"Number of parameters: {num_params / 1e6:.3f}M")

@@ -18,3 +18,9 @@ num_heads = 4
 head_size = 32            # 可以不等于 n_embd // num_heads，但这里 4 * 32 = 128
 num_layers = 4
 dropout = 0.1
+
+# MoE 配置
+use_moe = True            # 是否用 MoE 替换 FFN
+num_experts = 8           # 专家总数
+top_k = 2                 # 每个 token 激活的专家数
+moe_aux_loss_coef = 0.01  # 负载均衡辅助损失系数
